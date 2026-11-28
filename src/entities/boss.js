@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { FRAME } from '../world/frame.js';
+// cruising height of the time-up ship (SE1): open sky high above the top platform
+const HUNTER_Y = FRAME.cy + FRAME.halfH - 3.8; // low enough that the whole (new, taller) saucer clears the SCORE panel
 import * as A from '../assets.js';
 import { damp, rand, clamp } from './physics.js';
 import { Enemy } from './enemy.js';
@@ -7,9 +10,77 @@ import { Plasma } from './shot.js';
 const beamGeo = new THREE.CylinderGeometry(1, 1, 1, 24, 1, true);
 beamGeo.translate(0, -0.5, 0);
 
-function makeBeam(g, color) {
+// The pilot's look, matched to the other aliens: the same lime skin (smooth, shaded from the
+// model's own lighting) and the same big magenta eye, painted in the shader so the eye can look
+// where the saucer is heading. The saucer gets the same smooth glossy finish as e2.
+// Measured on the model (bind pose, model units): the pilot's head is a ball at HEAD_C, and the
+// eye is the patch of it facing EYE_AX, about 25 degrees across.
+const HEAD_C = '-0.0111, 0.35, 0.0331', EYE_AX = '0.1339, 0.1835, 0.9739', IRIS_AX = '0.1774, 0.2453, 0.9531';
+const lin = (hex) => { const c = new THREE.Color(hex); return `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`; };
+export const hunterLook = { value: 0 }; // -1 looking left .. 1 looking right (screen)
+let hunterPainted = false;
+function paintHunter(model) {
+  model.traverse((o) => {
+    if (!o.isMesh || o.material.userData.hunterPaint) return;
+    const m = o.material;
+    m.userData.hunterPaint = true;
+    m.metalnessMap = m.roughnessMap = null;
+    m.metalness = 0.1; m.roughness = 0.3; m.envMapIntensity = 1.2;
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.uLook = hunterLook;
+      sh.vertexShader = 'varying vec3 vBindP;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n  vBindP = position;');
+      sh.fragmentShader = 'varying vec3 vBindP;\nuniform float uLook;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
+      {
+        vec3 base = diffuseColor.rgb;
+        float lum = dot(base, vec3(0.299, 0.587, 0.114));
+        vec3 dd = vBindP - vec3(${HEAD_C}); float rr = length(dd); vec3 dn = dd / rr;
+        vec3 ax = normalize(vec3(${EYE_AX}));
+        float a = acos(clamp(dot(dn, ax), -1.0, 1.0));
+        bool lime = base.g > base.r && base.g > base.b * 1.6;
+        bool purple = base.b > base.g * 1.3 && base.r > base.g;
+        bool onHead = rr < 0.226;
+        if (onHead && !purple && (a < 0.36 || (a < 0.45 && !lime))) {
+          // the eye: white, with the aliens' magenta iris swung toward where the saucer is going
+          float yaw = uLook * (uLook > 0.0 ? 0.2 : 0.3); // less room on the right of this eye
+          vec3 i0 = normalize(vec3(${IRIS_AX}));
+          vec3 irisDir = normalize(vec3(i0.x * cos(yaw) + i0.z * sin(yaw), i0.y, -i0.x * sin(yaw) + i0.z * cos(yaw)));
+          float ai = acos(clamp(dot(dn, irisDir), -1.0, 1.0));
+          vec3 col = vec3(1.0) * (0.82 + 0.18 * smoothstep(0.1, 0.6, lum));
+          vec3 irisCol = mix(${lin('#7a0c78')}, ${lin('#e8178f')}, smoothstep(0.05, 0.17, ai));
+          col = mix(col, irisCol, 1.0 - smoothstep(0.17, 0.19, ai));
+          col = mix(col, ${lin('#2a0630')}, 1.0 - smoothstep(0.07, 0.085, ai));
+          vec3 h1 = normalize(irisDir + vec3(-0.12, 0.14, 0.0));
+          col = mix(col, vec3(1.0), 1.0 - smoothstep(0.045, 0.06, acos(clamp(dot(dn, h1), -1.0, 1.0))));
+          diffuseColor.rgb = col;
+        } else if (lime && length(vBindP.xz - vec2(-0.011, 0.033)) < 0.32 && vBindP.y > 0.22) {
+          // lime skin (head and antennae), the same green as e1, keeping the model's shading
+          diffuseColor.rgb = mix(${lin('#3f8a10')}, ${lin('#8fd62a')}, smoothstep(0.08, 0.55, lum)) * (0.85 + 0.3 * smoothstep(0.4, 0.9, lum));
+        }
+      }`);
+    };
+    m.customProgramCacheKey = () => 'hunterPaint';
+    m.needsUpdate = true;
+  });
+}
+
+/** The hunter saucer: the owner's alien-in-a-UFO model (falls back to the old saucer). */
+export function makeHunterUfo() {
+  if (!A.has('HunterUFO')) return A.clone('UFO');
+  const g = new THREE.Group(), m = A.clone('HunterUFO');
+  if (!hunterPainted) { paintHunter(m); hunterPainted = true; } // the clone shares the model's material
+  hunterLook.value = 0;
+  // the model is ~1 unit across with its base at 0: scaled to the old saucer's size, base lowered
+  // so the beam still leaves from under the hull
+  m.scale.setScalar(2.5); m.position.y = -0.4;
+  m.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
+  g.add(m);
+  return g;
+}
+
+export function makeBeam(g, color, { overPlatforms = false } = {}) {
   const m = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({
     color, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, alphaMap: g.bg.beamTex,
+    depthTest: !overPlatforms, // drawn over the platforms, so it visibly cuts through them
   }));
   m.visible = false;
   m.renderOrder = 22;
@@ -23,12 +94,18 @@ export class Hunter {
     this.x = g.player.x; this.y = 19;
     this.state = 'track'; this.t = 0; this.stateT = 2.5;
     this.root = new THREE.Group();
-    this.ufo = A.clone('UFO');
-    this.ufo.scale.setScalar(1.25);
+    this.ufo = makeHunterUfo();
+    this.ufo.scale.setScalar(1.1);
     this.root.add(this.ufo);
     this.lights = this.ufo.getObjectByName('UFO_Lights');
-    this.beam = makeBeam(g, '#ff4ae0');
+    // the beam: a see-through pink column (normal blending, so it tints what's behind it instead
+    // of burning it out to white) with a thin bright core
+    this.beam = makeBeam(g, '#ff4ae0', { overPlatforms: true });
+    this.beam.material.blending = THREE.NormalBlending;
     this.root.add(this.beam);
+    this.core = makeBeam(g, '#ffc4f2', { overPlatforms: true });
+    this.core.renderOrder = 23;
+    this.root.add(this.core);
     g.scene.add(this.root);
     this.leaving = false;
     this.dead = false;
@@ -41,39 +118,55 @@ export class Hunter {
       this.y += dt * 12;
       if (this.y > 26) { this.remove(); return false; }
     } else {
-      this.y = damp(this.y, 13.2, 2, dt);
+      // SE1 hovers up in the open sky above the top platform
+      this.y = damp(this.y, HUNTER_Y, 2, dt);
       this.stateT -= dt;
       if (this.state === 'track') {
+        const px = this.x;
         this.x = damp(this.x, p.x, 1.6, dt);
-        if (this.stateT <= 0) { this.state = 'charge'; this.stateT = 0.9; g.sfx.play('charge', { dur: 0.9 }); }
+        this.vx = dt > 0 ? (this.x - px) / dt : 0;
+        if (this.stateT <= 0) { this.state = 'charge'; this.stateT = 0.9; g.sfx.play('ufocharge', { dur: 0.9 }); } // as in the trailer
       } else if (this.state === 'charge') {
-        if (this.stateT <= 0) { this.state = 'fire'; this.stateT = 0.7; g.sfx.play('beam'); g.fx.shake(0.2); }
+        if (this.stateT <= 0) { this.state = 'fire'; this.stateT = 0.7; g.sfx.play('hunterfire'); g.fx.shake(0.2); }
       } else if (this.state === 'fire') {
         if (p.state === 'alive' && Math.abs(p.x - this.x) < 1.0) p.hurt(this.x);
-        if (Math.random() < 0.6) g.fx.sparks(this.x + rand(-0.8, 0.8), g.level.land(this.x, 0.5, this.y, -5) ?? 0, '#ff4ae0', 2);
+        // the beam cuts straight down through every platform to the floor: sparks where it
+        // passes through each one, and on the floor
+        if (Math.random() < 0.6) {
+          const hits = g.level.segments.filter((s) => s.x0 <= this.x + 0.5 && s.x1 >= this.x - 0.5 && s.y < this.y - 0.5);
+          const s = hits[(Math.random() * hits.length) | 0];
+          g.fx.sparks(this.x + rand(-0.8, 0.8), s ? s.y : 0, '#ff4ae0', 2);
+        }
         if (this.stateT <= 0) { this.state = 'track'; this.stateT = 2.4; }
       }
     }
-    const b = this.beam;
-    const ground = g.level.land(this.x, 0.3, this.y - 0.5, -5) ?? 0;
-    const len = this.y - 0.3 - ground;
-    b.position.y = -0.3;
+    const b = this.beam, c = this.core;
+    // the beam reaches all the way down to the floor (it passes through platforms)
+    const len = this.y - 0.3;
+    b.position.y = c.position.y = -0.3;
     if (this.state === 'charge') {
-      b.visible = true;
-      b.scale.set(0.12, len, 0.12);
-      b.material.opacity = 0.4 + Math.sin(this.t * 50) * 0.4;
+      b.visible = false;
+      c.visible = true;
+      c.scale.set(0.1, len, 0.1);
+      c.material.opacity = 0.35 + Math.sin(this.t * 50) * 0.35;
     } else if (this.state === 'fire') {
-      b.visible = true;
-      b.scale.set(1.0 + Math.sin(this.t * 40) * 0.08, len, 1.0);
-      b.material.opacity = 0.85;
-    } else b.visible = false;
+      b.visible = c.visible = true;
+      b.scale.set(0.8 + Math.sin(this.t * 40) * 0.06, len, 0.8);
+      b.material.opacity = 0.5;
+      c.scale.set(0.2 + Math.sin(this.t * 55) * 0.03, len, 0.2);
+      c.material.opacity = 0.9;
+    } else b.visible = c.visible = false;
     if (this.lights) this.lights.rotation.y = this.t * 4;
+    // the pilot's eye looks the way the saucer is sliding (back to the middle when it stops)
+    if (this.state !== 'track') this.vx = 0;
+    if (dt > 0) hunterLook.value = damp(hunterLook.value, clamp((this.vx || 0) / 2.5, -1, 1), 8, dt);
     this.ufo.rotation.z = Math.sin(this.t * 2) * 0.08;
-    this.root.position.set(this.x, this.y + Math.sin(this.t * 3) * 0.2, 0.3);
+    // in front of the playfield (z 2.3)
+    this.root.position.set(this.x, this.y + Math.sin(this.t * 3) * 0.2, 2.3);
     return true;
   }
 
-  leave() { this.leaving = true; this.beam.visible = false; }
+  leave() { this.leaving = true; this.state = 'leave'; this.beam.visible = this.core.visible = false; }
   remove() { this.dead = true; this.g.scene.remove(this.root); }
 }
 
@@ -168,6 +261,7 @@ export class Boss {
     g.focusOn(this.x, this.y, 2.2);
     g.post.kick({ flash: 0.7, radial: 0.35, aberration: 0.04 });
     g.fx.text('K.O.!', this.x, this.y + 2, 'big gold', 2.0);
+    g.fx.hc('Explosion_02', this.x, this.y, { scale: 0.6 });
     for (const e of g.enemies) if (e.alive && e.state !== 'spawn') e.killBy(e.x > this.x ? 1 : -1, 1);
     for (const h of g.hazards) h.destroy && h.destroy(false);
   }
@@ -259,8 +353,8 @@ export class Boss {
         const alive = g.enemies.filter((e) => e.alive).length;
         const max = this.phase === 2 ? 4 : 3;
         if (alive < max) {
-          const types = ['basic', 'jumper', 'shooter'];
-          const e = new Enemy(g, types[(Math.random() * (this.phase === 2 ? 3 : 2)) | 0], this.x, this.y - 1.2, { dropIn: true });
+          const types = ['basic', 'shooter'];
+          const e = new Enemy(g, types[(Math.random() * (this.phase === 2 ? 2 : 1)) | 0], this.x, this.y - 1.2, { dropIn: true });
           e.vy = 3; e.vx = rand(-3, 3);
           g.enemies.push(e);
           g.sfx.play('teleport');

@@ -3,9 +3,9 @@
 // multi-touch (one pointer per thumb) and feeds the same abstract actions the
 // keyboard and gamepad produce, so gameplay code never knows the difference.
 
-const STICK_R = 58;      // px the knob can travel from the joystick centre
-const DEAD_X = 0.32;     // horizontal dead zone (fraction of STICK_R)
-const DOWN_Y = 0.58;     // push this far down (and mostly downward) to hold "down"
+const STICK_R = 46;      // px the knob can travel from the joystick centre (short, so turning around is quick)
+const DEAD_X = 0.12;     // horizontal dead zone (fraction of STICK_R): about 6 px, so a small nudge already runs
+const DOWN_Y = 0.35;     // push this far down to hold "down" (about 16 px): down + JUMP drops through a ledge
 
 // keep receiving a thumb's moves even after it slides off the element
 const capture = (el, id) => { try { el.setPointerCapture(id); } catch { /* pointer already gone */ } };
@@ -19,6 +19,7 @@ export class TouchControls {
     this.enabled = false;
     this.stick = { id: null, ox: 0, oy: 0, x: 0, y: 0 };
     this.buttons = new Map(); // pointerId -> action name
+    this.btnPos = new Map(); // pointerId -> last { x, y } of that finger
     this.lastBuzz = 0;
 
     this.zone = root.querySelector('.stick-zone');
@@ -41,6 +42,49 @@ export class TouchControls {
     document.addEventListener('gesturestart', (e) => e.preventDefault());
     document.addEventListener('dblclick', (e) => e.preventDefault());
 
+    // a quick sideways flick anywhere on the screen (on the joystick side, the buttons or open
+    // space) is reported to the game as a swipe: it rolls a captured egg the dino is next to
+    this.onSwipe = null;
+    this.flicks = new Map(); // pointerId -> { x, y, t }
+    window.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') this.flicks.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() }); }, { capture: true, passive: true });
+    const endFlick = (e) => {
+      const f = this.flicks.get(e.pointerId); if (!f) return;
+      this.flicks.delete(e.pointerId);
+      if (e.type !== 'pointerup' || !this.onSwipe) return;
+      const dx = e.clientX - f.x, dy = e.clientY - f.y, dt = performance.now() - f.t;
+      if (dt < 350 && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.4) this.onSwipe(dx > 0 ? 1 : -1);
+    };
+    window.addEventListener('pointerup', endFlick, { capture: true, passive: true });
+    window.addEventListener('pointercancel', endFlick, { capture: true, passive: true });
+
+    // iPhones sometimes never send the "finger lifted" event (a swipe from the screen edge or the home bar
+    // taken over by the system, several fingers at once), which left the dino running on its own. Safety nets:
+    // 1) a lift or cancel anywhere on the page still counts for the stick or a button
+    for (const ev of ['pointerup', 'pointercancel']) {
+      window.addEventListener(ev, (e) => { if (e.pointerId === this.stick.id) this._stickUp(e); if (this.buttons.has(e.pointerId)) this._btnUp(e); }, { capture: true, passive: true });
+    }
+    // 2) every touch event lists all fingers still on the screen: each control we think is held is matched to
+    //    the nearest finger, and one left without a finger is let go
+    const check = (e) => {
+      if (!this.enabled || !e.touches) return;
+      const free = [...e.touches].map((tc) => ({ x: tc.clientX, y: tc.clientY }));
+      const claim = (x, y) => {
+        let bi = -1, bd = Infinity;
+        free.forEach((f, i) => { const d = Math.hypot(f.x - x, f.y - y); if (d < bd) { bd = d; bi = i; } });
+        if (bi < 0) return false;
+        free.splice(bi, 1);
+        return true;
+      };
+      const s = this.stick;
+      if (s.id !== null && !claim(s.ox + s.x, s.oy + s.y)) this._stickUp({ pointerId: s.id });
+      for (const [id, pos] of [...this.btnPos]) if (this.buttons.has(id) && !claim(pos.x, pos.y)) this._btnUp({ pointerId: id });
+    };
+    for (const ev of ['touchend', 'touchcancel']) window.addEventListener(ev, check, { capture: true, passive: true });
+    // 3) leaving the game (app switch, lock screen, notification pulled down) lets go of everything
+    window.addEventListener('blur', () => this.reset());
+    window.addEventListener('pagehide', () => this.reset());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
+
     if (isTouchDevice()) this.enable();
     // touch laptops: switch on the first time a finger actually touches the screen
     window.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') this.enable(); }, { capture: true });
@@ -56,9 +100,12 @@ export class TouchControls {
   collect(out) {
     if (this.stick.id !== null) {
       const nx = this.stick.x / STICK_R, ny = this.stick.y / STICK_R;
-      if (nx < -DEAD_X) out.add('left');
-      if (nx > DEAD_X) out.add('right');
-      if (ny > DOWN_Y && ny > Math.abs(nx) * 0.7) out.add('down');
+      // pushed mostly straight down: that's "down" (for drop-through), with no running at the same time
+      if (ny > DOWN_Y && ny > Math.abs(nx) * 1.2) out.add('down');
+      else {
+        if (nx < -DEAD_X) out.add('left');
+        if (nx > DEAD_X) out.add('right');
+      }
     }
     for (const a of this.buttons.values()) if (a) out.add(a);
   }
@@ -127,6 +174,7 @@ export class TouchControls {
   _btn(e, down) {
     if (!down && !this.buttons.has(e.pointerId)) return;
     if (down) { e.preventDefault(); capture(this.pad, e.pointerId); }
+    this.btnPos.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const hit = this._hitButton(e.clientX, e.clientY);
     const prev = this.buttons.get(e.pointerId) ?? null;
     if (hit === prev && !down) return;
@@ -136,18 +184,19 @@ export class TouchControls {
   }
 
   _btnUp(e) {
+    this.btnPos.delete(e.pointerId);
     if (!this.buttons.delete(e.pointerId)) return;
     this._paintButtons();
   }
 
   _hitButton(x, y) {
-    // nearest button within a generous radius: thumbs are imprecise
+    // arcade style: any touch on the button side presses the nearest button, so a thumb never misses
     let best = null, bestD = Infinity;
     for (const b of this.btnEls) {
       const r = b.getBoundingClientRect();
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
       const d = Math.hypot(x - cx, y - cy) / (r.width / 2);
-      if (d < 1.45 && d < bestD) { bestD = d; best = b.dataset.action; }
+      if (d < bestD) { bestD = d; best = b.dataset.action; }
     }
     return best;
   }
@@ -160,6 +209,7 @@ export class TouchControls {
   /** Drop every held touch (pause, orientation change, stage transitions). */
   reset() {
     this.buttons.clear();
+    this.btnPos.clear();
     this._paintButtons();
     if (this.stick.id !== null) this._stickUp({ pointerId: this.stick.id });
   }

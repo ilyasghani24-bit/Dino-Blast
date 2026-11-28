@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { NOISE_GLSL, applyDetail } from './detail.js';
-import { LOW } from '../quality.js';
+import { LOW, PhysMat } from '../quality.js';
+import { isTouchDevice } from '../engine/touch.js';
 
 // ---------------------------------------------------------------------------
 // PBR materials. Baked, tileable texture sets (albedo / normal / ORM) are
@@ -14,7 +15,9 @@ export async function loadPBRTextures(renderer) {
   const L = new THREE.TextureLoader();
   const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   await Promise.all(SETS.flatMap((n) => ['albedo', 'normal', 'orm'].map(async (k) => {
-    const t = await L.loadAsync(`assets/tex/${n}_${k}.jpg`);
+    // phones load half-size copies (assets/tex/lite): 2.4 MB instead of 14 MB to download, and about
+    // a quarter of the graphics memory, which is what weak phones run out of first
+    const t = await L.loadAsync(`assets/tex/${LOW ? 'lite/' : ''}${n}_${k}.jpg`);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.anisotropy = aniso;
     t.colorSpace = k === 'albedo' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
@@ -24,6 +27,13 @@ export async function loadPBRTextures(renderer) {
 
 /** Upgrade any standard material to MeshPhysicalMaterial, keeping its params. */
 export function toPhysical(m) {
+  if (LOW) { // 5.5: phones get a standard material that accepts (and ignores) the physical-only settings
+    if (m.isPhoneMaterial) return m;
+    const p = new PhysMat();
+    THREE.MeshStandardMaterial.prototype.copy.call(p, m);
+    p.name = m.name;
+    return p;
+  }
   if (m.isMeshPhysicalMaterial) return m;
   const p = new THREE.MeshPhysicalMaterial();
   THREE.MeshStandardMaterial.prototype.copy.call(p, m);
@@ -37,7 +47,7 @@ export function toPhysical(m) {
  * scale: texture repeats per world unit. tint: albedo multiplier.
  * macro: large-scale brightness breakup to hide tiling. moss: moss on up-faces.
  */
-export function applyTriplanar(mat, set, { scale = 1, tint = '#ffffff', normalScale = 1, roughMul = 1, macro = 0.22, moss = 0, swapXZ = false } = {}) {
+export function applyTriplanar(mat, set, { scale = 1, tint = '#ffffff', normalScale = 1, roughMul = 1, macro = 0.22, moss = 0, swapXZ = false, detail = 0 } = {}) {
   const T = TEX[set];
   mat.color.set(tint);
   mat.map = null; mat.normalMap = null; mat.roughnessMap = null;
@@ -73,6 +83,13 @@ export function applyTriplanar(mat, set, { scale = 1, tint = '#ffffff', normalSc
           tpUY = ${swapXZ ? 'p.zx' : 'p.xz'};
           tpUZ = p.xy;
           vec3 alb = tri(tAlb);
+          ${detail > 0 ? `{
+            // detail layer: the same set at 3.3x the density, as a high-pass on top, for crisp close-up grain
+            vec2 o = vec2(0.37, 0.71);
+            vec3 det = texture2D(tAlb, tpUX * 3.3 + o).rgb * tpW.x + texture2D(tAlb, tpUY * 3.3 + o).rgb * tpW.y + texture2D(tAlb, tpUZ * 3.3 + o).rgb * tpW.z;
+            float hp = dot(det, vec3(0.3333)) - dot(alb, vec3(0.3333));
+            alb *= clamp(1.0 + hp * ${f(detail * 2.2)}, 0.55, 1.45);
+          }` : ''}
           ${LOW ? '' : `float mac = dh_fbm(vTP * 0.35);
           alb *= ${f(1 - macro)} + ${f(2 * macro)} * mac;`}
           diffuseColor.rgb *= alb;
@@ -89,6 +106,12 @@ export function applyTriplanar(mat, set, { scale = 1, tint = '#ffffff', normalSc
           vec3 ty = texture2D(tNrm, tpUY).xyz * 2.0 - 1.0;
           vec3 tz = texture2D(tNrm, tpUZ).xyz * 2.0 - 1.0;
           tx.xy *= ${f(normalScale)}; ty.xy *= ${f(normalScale)}; tz.xy *= ${f(normalScale)};
+          ${detail > 0 ? `{
+            vec2 o = vec2(0.37, 0.71);
+            tx.xy += (texture2D(tNrm, tpUX * 3.3 + o).xy * 2.0 - 1.0) * ${f(detail * 1.4)};
+            ty.xy += (texture2D(tNrm, tpUY * 3.3 + o).xy * 2.0 - 1.0) * ${f(detail * 1.4)};
+            tz.xy += (texture2D(tNrm, tpUZ * 3.3 + o).xy * 2.0 - 1.0) * ${f(detail * 1.4)};
+          }` : ''}
           tx = vec3(tx.xy + n.zy, abs(tx.z) * n.x);
           ${swapXZ
             ? 'ty = vec3(ty.xy + n.zx, abs(ty.z) * n.y); vec3 wy = ty.yzx;'
@@ -102,18 +125,18 @@ export function applyTriplanar(mat, set, { scale = 1, tint = '#ffffff', normalSc
         reflectedLight.indirectSpecular *= tpAO;
         reflectedLight.directDiffuse *= mix(1.0, tpAO, 0.45);`);
   };
-  mat.customProgramCacheKey = () => `tri${LOW ? 'L' : ''}-${set}-${scale}-${swapXZ}-${moss}-${macro}-${normalScale}-${roughMul}`;
+  mat.customProgramCacheKey = () => `tri${LOW ? 'L' : ''}-${set}-${scale}-${swapXZ}-${moss}-${macro}-${normalScale}-${roughMul}-${detail}`;
   mat.needsUpdate = true;
   return mat;
 }
 
 // library material name -> PBR recipe
 const LIB = {
-  Stone_A: ['rock', { scale: 0.9, tint: '#ffffff', moss: 0.45 }],
-  Stone_B: ['rock', { scale: 0.9, tint: '#d9c6b0', moss: 0.45 }],
-  Stone_C: ['rock', { scale: 0.9, tint: '#fff3e2', moss: 0.35 }],
-  Dirt: ['dirt', { scale: 1.1, tint: '#ffffff' }],
-  Grass: ['grass', { scale: 0.7, tint: '#ffffff' }],
+  Stone_A: ['rock', { scale: 0.9, tint: '#ffffff', moss: 0.45, normalScale: 1.8, detail: 0.5 }],
+  Stone_B: ['rock', { scale: 0.9, tint: '#d9c6b0', moss: 0.45, normalScale: 1.8, detail: 0.5 }],
+  Stone_C: ['rock', { scale: 0.9, tint: '#fff3e2', moss: 0.35, normalScale: 1.8, detail: 0.5 }],
+  Dirt: ['dirt', { scale: 1.1, tint: '#ffffff', detail: 0.4 }],
+  Grass: ['grass', { scale: 0.7, tint: '#ffffff', detail: 0.35 }],
   Grass_Dark: ['grass', { scale: 0.7, tint: '#a8c098' }],
   Moss: ['grass', { scale: 1.6, tint: '#86a070' }],
   Vine: ['grass', { scale: 1.6, tint: '#7a9460' }],
@@ -172,7 +195,33 @@ function applyPhys(mat, spec) {
 }
 
 /** Convert every library material to physical PBR and assign its recipe. */
+// Phones: no model texture bigger than 1024 px. A couple of models carry 2048 px maps, four times the graphics
+// memory of a 1024 one, for detail that is a few pixels tall on a phone screen.
+const MAX_TEX = 1024;
+function capTexture(t) {
+  const im = t && t.isTexture && !t.isDataTexture && !t.isCompressedTexture ? t.image : null;
+  if (!im || !(im.width > MAX_TEX || im.height > MAX_TEX) || t.userData.capped) return;
+  const k = MAX_TEX / Math.max(im.width, im.height);
+  const c = document.createElement('canvas');
+  c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(im, 0, 0, c.width, c.height);
+  if (im.close) im.close(); // an ImageBitmap: free the full-size copy now
+  t.image = c;
+  t.userData.capped = true;
+  t.needsUpdate = true;
+}
+const TEX_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap', 'bumpMap'];
+function capLibraryTextures(lib) {
+  for (const root of Object.values(lib)) root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (const m of [].concat(o.material)) if (m) for (const k of TEX_SLOTS) capTexture(m[k]);
+  });
+}
+
 export function patchLibraryPBR(lib) {
+  if (LOW || isTouchDevice()) capLibraryTextures(lib);
   const cache = new Map();
   for (const root of Object.values(lib)) {
     root.traverse((o) => {
@@ -198,6 +247,6 @@ export function patchLibraryPBR(lib) {
 
 /** Build a new physical triplanar material (for procedural background meshes). */
 export function pbrMaterial(set, opts = {}) {
-  const m = new THREE.MeshPhysicalMaterial({ roughness: 0.9, metalness: 0 });
+  const m = new PhysMat({ roughness: 0.9, metalness: 0 });
   return applyTriplanar(m, set, opts);
 }

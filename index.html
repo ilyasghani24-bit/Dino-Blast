@@ -3,14 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="theme-color" content="#0d0b24">
+<meta name="theme-color" content="#14200d">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Dino Egg Bros V2</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Luckiest+Guy&family=Nunito:wght@700;900&display=swap" rel="stylesheet">
+<title>Dino Blast 5.7</title>
+<link rel="preload" href="assets/ui/loading.jpg" as="image">
+<link rel="preload" href="assets/ui/title.webp" as="image">
+<link rel="preload" href="assets/fonts/LilitaOne.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="assets/fonts/LuckiestGuy.woff" as="font" type="font/woff" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script type="importmap">
 {
@@ -29,31 +30,31 @@
     <div class="hud-left">
       <div class="portrait"><img id="portrait-img" alt=""></div>
       <div class="lives-col">
-        <div class="lives"><span class="x">x</span><span id="lives">3</span></div>
+        <div class="lives stone-panel"><span class="x">x</span><span id="lives">2</span></div>
         <div id="hearts" class="hearts"></div>
       </div>
     </div>
     <div class="hud-center">
-      <div class="score-label">SCORE</div>
-      <div id="score" class="score">0000000</div>
+      <div class="score-label" data-stone="SCORE"></div>
+      <div id="score" class="score stone-panel">0000000</div>
     </div>
     <div class="hud-right">
-      <div class="counter"><img id="coin-img" alt=""><span class="x">x</span><span id="coins">0</span></div>
-      <div class="counter"><img id="egg-img" alt=""><span class="x">x</span><span id="eggs">0</span></div>
-      <button id="pause-btn" class="pause-btn" aria-label="Pause"><span></span><span></span></button>
+      <div class="counter stone-panel"><img id="coin-img" alt=""><span class="x">x</span><span id="coins">0</span></div>
+      <div class="counter stone-panel"><img id="egg-img" alt=""><span class="x">x</span><span id="eggs">0</span></div>
+      <button id="pause-btn" class="pause-btn stone-btn teal" aria-label="Pause"><span></span><span></span></button>
     </div>
     <div id="powerups" class="powerups"></div>
     <div id="boss-bar" class="boss-bar hidden">
-      <div class="boss-name">MOTHERSHIP ZORGAX</div>
-      <div class="boss-track"><div id="boss-fill" class="boss-fill"></div><div id="boss-lag" class="boss-lag"></div></div>
+      <div class="boss-name">GORGO</div>
+      <div class="boss-track stone-panel"><div id="boss-fill" class="boss-fill"></div><div id="boss-lag" class="boss-lag"></div></div>
     </div>
   </div>
 
   <div id="touch" aria-hidden="true">
     <div class="stick-zone"><div class="stick-base"></div><div class="stick-knob"></div></div>
     <div class="btn-zone">
-      <div class="tbtn tbtn-fire" data-action="fire"><span>THROW</span></div>
-      <div class="tbtn tbtn-jump" data-action="jump"><span>JUMP</span></div>
+      <div class="tbtn tbtn-fire stone-btn orange" data-action="fire"><span>THROW</span></div>
+      <div class="tbtn tbtn-jump stone-btn teal" data-action="jump"><span>JUMP</span></div>
     </div>
   </div>
 
@@ -62,44 +63,107 @@
   <div id="banner" class="banner hidden"><div id="banner-main" class="banner-main"></div><div id="banner-sub" class="banner-sub"></div></div>
   <div id="combo" class="combo hidden"></div>
 
-  <div id="title" class="screen">
-    <div class="logo">
-      <div class="logo-top">DINO</div>
-      <div class="logo-bottom">EGG BROS</div>
+  <div id="title" class="screen title-art">
+    <!-- the painted title art, letterboxed to its 16:9 shape over a blurred copy of itself.
+         Live bits sit on top in the art's own coordinates (% of the picture): copies of the logo and
+         the stone buttons cut from the same picture (so they can breathe, glow and press), the UFO
+         beams, the volcano and the saucers' jets, and sparkles, pollen and falling leaves. -->
+    <div class="ta-fill"></div>
+    <div class="ta-box">
+      <div class="ta-scene">
+        <div class="ta-bg"></div>
+        <div class="ta-fx ta-volcano" style="--l:9.5;--t:9;--w:15;--h:24"></div>
+        <div class="ta-fx ta-beam" style="--l:72.6;--t:19.6;--w:13.9;--h:23.6"></div>
+        <div class="ta-fx ta-beam small" style="--l:86.3;--t:27.6;--w:4.6;--h:10;animation-delay:-.7s"></div>
+        <div class="ta-fx ta-beam small" style="--l:93;--t:22.6;--w:4.6;--h:10.5;animation-delay:-1.4s"></div>
+        <div class="ta-fx ta-jet" style="--l:4.2;--t:36;--w:4.2;--h:8"></div>
+        <div class="ta-fx ta-jet" style="--l:91.4;--t:47.4;--w:4.2;--h:8;animation-delay:-.5s"></div>
+        <div class="ta-art ta-logo" style="--l:28.6;--t:0;--w:43.6;--h:64"></div>
+        <div class="ta-fx ta-eggglow" style="--l:30.5;--t:53.5;--w:9.5;--h:16"></div>
+        <div class="ta-sparkles" aria-hidden="true"></div>
+        <button id="start-btn" class="ta-btn ta-arcade" style="--l:39.9;--t:65.9;--w:23.3;--h:13.5" aria-label="Arcade"><span class="ta-art"></span><span class="ta-shine"></span></button>
+        <button id="title-settings-btn" class="ta-btn ta-options" style="--l:38.9;--t:79;--w:24.6;--h:13" aria-label="Options"><span class="ta-art"></span><span class="ta-shine"></span></button>
+      </div>
     </div>
-    <div class="tagline">Trap the alien invaders in eggs. Roll them into oblivion.</div>
-    <button id="start-btn" class="big-btn">PRESS START</button>
-    <div class="controls touch-only">
-      <div><b>Left thumb</b>: drag anywhere to move &nbsp;·&nbsp; hold <b>down</b> + JUMP to drop</div>
-      <div><b>THROW</b> an egg (hold to keep throwing) &nbsp;·&nbsp; throw at a full egg to <b>KICK</b> it</div>
-    </div>
-    <div class="controls key-only">
-      <div><kbd>←</kbd><kbd>→</kbd> / <kbd>A</kbd><kbd>D</kbd> move</div>
-      <div><kbd>Z</kbd> / <kbd>Space</kbd> / <kbd>↑</kbd> jump &nbsp;·&nbsp; <kbd>↓</kbd>+jump drop</div>
-      <div><kbd>X</kbd> / <kbd>J</kbd> throw egg &nbsp;·&nbsp; throw at a full egg to <b>KICK</b> it</div>
-      <div><kbd>P</kbd> / <kbd>Esc</kbd> pause &nbsp;·&nbsp; <kbd>M</kbd> mute &nbsp;·&nbsp; gamepad supported</div>
-    </div>
+    <div id="stage-select" class="stage-select" role="group" aria-label="Start on level"><span>LEVEL</span></div>
   </div>
 
   <div id="pause" class="screen hidden">
-    <div class="screen-title">PAUSED</div>
-    <button id="resume-btn" class="big-btn">RESUME</button>
+    <div class="screen-title" data-stone="PAUSED"></div>
+    <button id="resume-btn" class="big-btn stone-btn orange">RESUME</button>
     <div class="btn-row">
-      <button id="mute-btn" class="small-btn">SOUND: ON</button>
-      <button id="fps-btn" class="small-btn">FPS: OFF</button>
+      <button id="mute-btn" class="small-btn stone-btn teal">SOUND: ON</button>
+      <button id="fps-btn" class="small-btn stone-btn teal">FPS: OFF</button>
+      <button id="settings-btn" class="small-btn stone-btn teal">OPTIONS</button>
+    </div>
+  </div>
+
+  <div id="settings" class="screen hidden" role="dialog" aria-labelledby="settings-title">
+    <div class="screen-title settings-title" id="settings-title" data-stone="OPTIONS" data-stone-start="2"></div>
+    <div class="settings-panel">
+      <section class="set-group stone-panel">
+        <div class="set-head">
+          <h2>Wind</h2>
+          <label class="switch"><input type="checkbox" id="set-wind-on"><span>On</span></label>
+        </div>
+        <p class="set-note">Moves trees, bushes, vines, grass, falling leaves, volcano smoke, clouds and mist.</p>
+        <label class="set-row" for="set-wind-strength"><span>Strength</span><input type="range" id="set-wind-strength" min="0" max="2.5" step="0.05"><output id="out-wind-strength"></output></label>
+        <label class="set-row" for="set-wind-speed"><span>Speed</span><input type="range" id="set-wind-speed" min="0.2" max="3" step="0.05"><output id="out-wind-speed"></output></label>
+        <label class="set-row" for="set-wind-direction"><span>Direction</span><input type="range" id="set-wind-direction" min="0" max="355" step="5"><output id="out-wind-direction"></output></label>
+        <div class="wind-presets" role="group" aria-label="Wind direction presets">
+          <button class="chip" data-dir="180">← Left</button>
+          <button class="chip" data-dir="45">↗ Up-right</button>
+          <button class="chip" data-dir="0">Right →</button>
+          <button class="chip" data-dir="135">↖ Up-left</button>
+        </div>
+      </section>
+      <section class="set-group stone-panel">
+        <div class="set-head">
+          <h2>Colour grade</h2>
+          <label class="switch"><input type="checkbox" id="set-grade-on"><span>On</span></label>
+        </div>
+        <p class="set-note">One shared colour palette, so the 3D world and the painted backdrop blend together.</p>
+        <label class="set-row" for="set-grade-strength"><span>Strength</span><input type="range" id="set-grade-strength" min="0" max="1.5" step="0.05"><output id="out-grade-strength"></output></label>
+      </section>
+      <section class="set-group stone-panel">
+        <div class="set-head"><h2>Graphics</h2></div>
+        <p class="set-note">Lower settings run cooler and smoother on phones. Auto picks one for your device and steps down if the game slows.</p>
+        <div class="wind-presets gfx-presets" role="group" aria-label="Graphics quality">
+          <button class="chip" data-gfx="auto">Auto</button>
+          <button class="chip" data-gfx="high">Quality</button>
+          <button class="chip" data-gfx="medium">Balanced</button>
+          <button class="chip" data-gfx="low">Performance</button>
+          <button class="chip" data-gfx="saver">Battery saver</button>
+        </div>
+        <p class="set-note" id="gfx-current"></p>
+        <div class="set-head" style="margin-top:10px"><h2 style="font-size:1.05em">30 FPS mode</h2>
+          <label class="switch"><input type="checkbox" id="set-fps30"><span>On</span></label></div>
+        <p class="set-note">Draws 30 frames a second instead of 60: about half the battery use and much less heat, a little less smooth.</p>
+        <div class="set-head" style="margin-top:10px"><h2 style="font-size:1.05em">Screenshot mode</h2>
+          <label class="switch"><input type="checkbox" id="set-photo"><span>On</span></label></div>
+        <p class="set-note">Hides the score, buttons and stick so you can take clean screenshots. Turn it off with a two-finger tap (keyboard: H). Not saved: off again next time.</p>
+      </section>
+    </div>
+    <div class="btn-row">
+      <button id="settings-reset" class="small-btn stone-btn teal">RESET</button>
+      <button id="settings-done" class="small-btn stone-btn orange">DONE</button>
     </div>
   </div>
 
   <div id="gameover" class="screen hidden">
-    <div class="screen-title" id="gameover-title">GAME OVER</div>
-    <div class="final-score">SCORE <span id="final-score">0</span></div>
+    <div class="screen-title" id="gameover-title" data-stone="GAME OVER"></div>
+    <div class="final-score stone-panel">SCORE <span id="final-score">0</span></div>
     <div class="final-score small">BEST <span id="best-score">0</span></div>
-    <button id="restart-btn" class="big-btn">PLAY AGAIN</button>
+    <button id="restart-btn" class="big-btn stone-btn orange">PLAY AGAIN</button>
   </div>
 
   <div id="loading" class="screen">
-    <div class="loading-egg"></div>
-    <div class="loading-text">Hatching…</div>
+    <div class="art-blur"></div>
+    <div class="load-art">
+      <div id="load-tip" class="load-tip">Throw eggs at an alien to trap it, then throw at the full egg to HIT it!</div>
+      <div class="load-bar"><div id="load-fill" class="load-fill"></div><span id="load-pct" class="load-pct"></span></div>
+      <div class="loading-text"></div>
+    </div>
   </div>
 
   <div id="rotate" class="screen">
@@ -111,6 +175,18 @@
 
   <div id="flash"></div>
 </div>
+<style>html,body{background:#0f170b!important}</style>
+<style>#gl-lost[hidden]{display:none!important}</style>
+<div id="gl-lost" hidden style="position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:#0f170b;color:#f2e6c8;font:bold 20px/1.4 'Lilita One',sans-serif;text-align:center;padding:24px">The phone ran out of graphics memory.<br>Tap to reload the game.</div>
+<script>
+// If the phone drops the 3D picture (out of graphics memory), say so instead of showing a blank screen.
+document.getElementById('game').addEventListener('webglcontextlost', () => {
+  const m = document.getElementById('gl-lost');
+  m.hidden = false;
+  m.addEventListener('pointerdown', () => location.reload(), { once: true });
+});
+</script>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>
+

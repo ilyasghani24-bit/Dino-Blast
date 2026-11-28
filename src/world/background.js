@@ -1,11 +1,38 @@
 import * as THREE from 'three';
 import * as A from '../assets.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { mulberry } from './level.js';
 import { applyDetail } from './detail.js';
-import { LOW, lo } from '../quality.js';
+import { LOW, lo, PhysMat } from '../quality.js';
+// phones: the sky light stands in for the fill light they don't draw
+const PHONE_FILL_K = 0.3, PHONE_SUN = 1.03;
 import { Grass } from './grass.js';
 import { Backdrop3D } from './backdrop3d.js';
+import { litSprite, setSpriteGlow, updateWind, WIND } from './litsprites.js';
+
+// lit sprites around the arena: [sprite, x, y, z, height, options]
+// Behind the floor (z < -1.5) they read as scenery; in front (z > 1.8) only at the corners.
+// 5.7: colour match to the painted world 1 backdrop (softer and a little hazier than the raw renders)
+const GRADE_BACK = { sat: 0.82, gain: 0.96, haze: [0.42, 0.66, 0.7, 0.14] };
+const GRADE_FRONT = { sat: 0.8, gain: 0.86, haze: [0.3, 0.45, 0.4, 0.08] };
+const ARENA_PROPS = [
+  // on the back edge of the floor: the alien portal on the left, a palm clump on the right
+  // (5.7: the two rune pillars in the middle are gone; one stands where the crashed saucer was, see setDecor)
+  ['alien_portal', -7.3, -0.08, -1.45, 2.1, { crisp: true, orb: [0.413, 0.562, 0.085], grade: GRADE_BACK }],
+  ['palm_cluster', 7.4, -0.08, -1.5, 2.9, { flip: true, motion: 'tree', sway: 0.06, grade: GRADE_BACK }],
+  // foreground jungle in the bottom corners, over the walls
+  ['jungle_bush', -12.1, -1.3, 3.0, 4.6, { order: 2, motion: 'bush', sway: 0.05, grade: GRADE_FRONT }],
+  ['red_leaf_plant', -10.0, -1.15, 3.5, 2.6, { order: 3, motion: 'bush', sway: 0.08, grade: GRADE_FRONT }],
+  ['banana_bush', 12.1, -1.3, 3.0, 4.6, { flip: true, order: 2, motion: 'bush', sway: 0.05, grade: GRADE_FRONT }],
+  ['red_leaf_plant', 10.1, -1.15, 3.5, 2.4, { flip: true, order: 3, motion: 'bush', sway: 0.08, grade: GRADE_FRONT }],
+  // vines dropping from the canopy limb in the top corners
+  ['hanging_vines_a', -11.4, 15.9 + CANOPY_LIFT, 2.1, 3.7, { anchor: 'top', order: 2, motion: 'vine', sway: 0.07 }],
+  ['hanging_vines_b', 11.3, 15.9 + CANOPY_LIFT, 2.1, 4.2, { anchor: 'top', flip: true, order: 2, motion: 'vine', sway: 0.07 }],
+];
+// glow of lava, runes, portal and UFO lights per theme: day, day, afternoon, sunset, alien night
+const SPRITE_GLOW = [0.5, 0.5, 0.7, 1.2, 2.2];
 import { pbrMaterial } from './pbr.js';
+import { CANOPY_LIFT } from './frame.js';
 import { displace, fbm3, facet, dripRing } from './noise.js';
 
 // Painted 3D backdrop (assets/v2/, see backdrop3d.js) instead of the procedural 3D scenery.
@@ -13,6 +40,8 @@ import { displace, fbm3, facet, dripRing } from './noise.js';
 export const PAINTED_BACKDROP = true;
 // per-theme brightness of the painting: day, day, afternoon, sunset, alien night
 const BACKDROP_LIGHT = [1, 1, 0.95, 0.72, 0.38];
+// the gnarled limb across the top of the screen; off so SE1 has open sky to hover in
+const CANOPY_ARCH = false;
 
 const CLOUD_AMOUNT = [0.45, 0.4, 0.3, 0.55, 0.4];
 
@@ -190,8 +219,59 @@ void main() {
 
 /** Physical foliage material: soft sheen plus procedural leaf variation. */
 function leafMaterial(color) {
-  const m = new THREE.MeshPhysicalMaterial({ color, roughness: 0.62, sheen: lo(0.5, 0), sheenRoughness: 0.45, sheenColor: new THREE.Color('#d8ffb0') });
+  const m = new PhysMat({ color, roughness: 0.62, sheen: lo(0.5, 0), sheenRoughness: 0.45, sheenColor: new THREE.Color('#d8ffb0') });
   return applyDetail(m, 'leaf');
+}
+
+/**
+ * Merge vine pieces into one mesh per material that sways in the wind: every vertex gets
+ * a weight (0 where the vine hangs from, growing toward the free end) and a per-vine phase.
+ */
+function buildSwayMesh(parts) {
+  const buckets = new Map();
+  for (const m of parts) {
+    m.updateMatrixWorld(true);
+    const g = m.geometry.clone().applyMatrix4(m.matrixWorld);
+    const ng = g.index ? g.toNonIndexed() : g;
+    for (const k of Object.keys(ng.attributes)) if (!['position', 'normal'].includes(k)) ng.deleteAttribute(k);
+    const { top, len, ph } = m.userData.sway;
+    const pos = ng.attributes.position, n = pos.count;
+    const w = new Float32Array(n), phase = new Float32Array(n).fill(ph);
+    for (let i = 0; i < n; i++) w[i] = Math.pow(THREE.MathUtils.clamp((top - pos.getY(i)) / len, 0, 1), 1.2);
+    ng.setAttribute('aSway', new THREE.BufferAttribute(w, 1));
+    ng.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+    if (!buckets.has(m.material)) buckets.set(m.material, []);
+    buckets.get(m.material).push(ng);
+  }
+  const out = new THREE.Group();
+  for (const [mat, geos] of buckets) {
+    const merged = mergeGeometries(geos, false);
+    geos.forEach((g) => g.dispose());
+    if (!merged) continue;
+    const prev = mat.onBeforeCompile;
+    mat.onBeforeCompile = (sh, r) => {
+      if (prev) prev.call(mat, sh, r);
+      sh.uniforms.uWindTime = WIND.time;
+      sh.uniforms.uGust = WIND.gust;
+      sh.uniforms.uWindDir = WIND.dir;
+      sh.vertexShader = 'attribute float aSway;\nattribute float aPhase;\nuniform float uWindTime, uGust;\nuniform vec2 uWindDir;\n' +
+        sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+          {
+            // subtle: a slow swing along the wind plus a little flutter, more toward the tips
+            float t = uWindTime + aPhase;
+            float swing = (0.35 + 0.65 * sin(t * 0.9 + position.y * 0.25)) * uGust;
+            float flutter = sin(t * 2.6 + position.y * 1.7) * 0.25 * min(uGust, 1.5);
+            transformed.x += aSway * 0.16 * (swing * uWindDir.x + flutter);
+            transformed.z += aSway * 0.05 * sin(t * 1.3 + position.y * 0.6) * min(uGust, 1.5);
+          }`);
+    };
+    mat.customProgramCacheKey = () => 'vinesway' + (mat.userData.detail || '');
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    out.add(mesh);
+  }
+  return out;
 }
 
 function canvasTex(w, h, draw) {
@@ -202,6 +282,9 @@ function canvasTex(w, h, draw) {
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
+
+/** Side-wall shading (see _shadeFrame): brightness where they meet the level and at the screen edge, and how much colour is taken out. */
+export const WALL_SHADE = { half: { value: 10 }, inner: { value: 0.7 }, outer: { value: 0.36 }, mute: { value: 0.36 } };
 
 export class Background {
   constructor(scene, fx) {
@@ -239,9 +322,64 @@ export class Background {
       onFail: (url) => { console.warn('Backdrop image failed to load (' + url + '), using the 3D scenery'); this._unpaint(); },
     });
     this.scene.background = new THREE.Color('#5aa8f0'); // only ever seen past the painting's edges
-    const keep = new Set([this.frame, ...this.pteros]);
+    // painted, lit set dressing around the arena (replaces the 3D corner clumps)
+    this.arenaProps = new THREE.Group();
+    for (const [name, x, y, z, h, o] of ARENA_PROPS) {
+      const m = litSprite(name, { height: h, anchor: o.anchor || 'bottom', relief: o.relief ?? 1.4, motion: o.motion || 'none', sway: o.sway, crisp: !!o.crisp, orb: o.orb || null, grade: o.grade || null });
+      m.position.set(x, y, z);
+      if (o.flip) m.scale.x = -1;
+      m.renderOrder = o.order || 0;
+      this.arenaProps.add(m);
+    }
+    // 5.7: a rune pillar on the right at the back edge, where the crashed saucer used to lie (the saucer is gone)
+    // 1.6 tall so it fits under the ledge above that spot, ungraded so its runes read clearly
+    this.crashUfo = litSprite('rune_pillar', { height: 1.6, relief: 1.4, crisp: true });
+    this.crashUfo.position.set(7.35, -0.05, -1.25);
+    this.crashUfo.scale.x = -1;
+    this.crashUfo.visible = false;
+    this.arenaProps.add(this.crashUfo);
+    this.scene.add(this.arenaProps);
+    for (const m of this.arenaProps.children) { m.userData.baseX = m.position.x; m.userData.orig = { x: m.position.x, sx: m.scale.x, z: m.position.z, sy: m.scale.y, sz: m.scale.z }; }
+    this.propByName = (name) => this.arenaProps.children.filter((m, i) => ARENA_PROPS[i] && ARENA_PROPS[i][0] === name);
+    if (this.decorIndex !== undefined) this.setDecor(this.decorIndex);
+    this.fgCorners.visible = false;
+    const keep = new Set([this.frame, this.wallVines]);
     this._hiddenScenery = this.group.children.filter((c) => !keep.has(c) && c.visible);
     for (const c of this._hiddenScenery) c.visible = false;
+  }
+
+  /**
+   * Every three levels the set dressing around the arena changes a little (see decorSet in level.js):
+   *  0 as painted; 1 mirrored (portal and palms swap sides, the corner bushes and vines swap);
+   *  2 the palm clump is gone and a rune pillar stands at the back edge instead.
+   */
+  setDecor(set) {
+    this.decorIndex = set;
+    if (!this.arenaProps) return;
+    const P = this.arenaProps.children;
+    for (const m of P) {
+      const o = m.userData.orig;
+      if (!o) continue;
+      m.position.x = o.x; m.scale.x = o.sx; m.userData.baseX = o.x;
+      if (o.z !== undefined) { m.position.z = o.z; m.scale.y = o.sy; m.scale.z = o.sz; }
+      if (m !== this.crashUfo) m.visible = true;
+    }
+    if (set === 1) {
+      for (const name of ['alien_portal', 'palm_cluster', 'jungle_bush', 'banana_bush', 'hanging_vines_a', 'hanging_vines_b']) {
+        for (const m of this.propByName(name)) { m.position.x = -m.userData.orig.x; m.scale.x = -m.userData.orig.sx; m.userData.baseX = m.position.x; }
+      }
+    }
+    this.crashUfo.visible = false; // 5.7: the rune pillar here sat half-hidden under the ledge and looked messy - removed
+    for (const m of this.propByName('palm_cluster')) m.visible = set !== 2;
+    for (const name of this.hideProps || []) for (const m of this.propByName(name)) m.visible = false;
+    // per-level: a prop moved to another spot on the back edge of the floor (x in world units, from the centre)
+    // value: x, or [x, z, size] (z toward the viewer is +, size scales it)
+    for (const [name, v] of Object.entries(this.propPos || {})) for (const m of this.propByName(name)) {
+      const [x, z, k] = [].concat(v);
+      m.position.x = x; m.userData.baseX = x;
+      if (z !== undefined) m.position.z = z;
+      if (k !== undefined) m.scale.set(m.scale.x * k, m.scale.y * k, m.scale.z * k);
+    }
   }
 
   /** Give up on the painted backdrop and bring the 3D scenery back. */
@@ -249,6 +387,9 @@ export class Background {
     if (!this.painted) return;
     this.painted = false;
     this.backdrop.group.visible = false;
+    this.arenaProps.visible = false;
+    this.fgCorners.visible = true;
+    for (const p of this.pteros) p.visible = true;
     for (const c of this._hiddenScenery) c.visible = true;
     this.scene.background = null;
     if (this.themeIndex !== undefined) this.setTheme(this.themeIndex);
@@ -264,6 +405,7 @@ export class Background {
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;
+    sc.layers.enable(A.SHADOW_LAYER); // also see the low-detail shadow stand-ins for the rock (see mergeStatic)
     sc.left = -16; sc.right = 16; sc.top = 14; sc.bottom = -10; sc.near = 1; sc.far = 60;
     this.sun.shadow.bias = -0.0006;
     this.sun.shadow.normalBias = 0.03;
@@ -274,6 +416,10 @@ export class Background {
     this.fill = new THREE.DirectionalLight(0xffffff, 0.5);
     this.fill.position.set(4, 3, 10);
     s.add(this.fill);
+    // 5.5: phones drop the fill light. Every light is worked out again on every pixel of every lit material;
+    // the fill's share goes into the sky light instead (see setTheme). The rim light stays: it carries each
+    // world's colour (the pink glow on the boss stage's grass), which the sky light can't fake.
+    if (LOW) this.fill.visible = false;
   }
 
   _sky() {
@@ -741,7 +887,60 @@ export class Background {
     this.group.add(this.bankGrass.mesh);
   }
 
+  /**
+   * Arena half-width for the current stage (10 for normal stages). The side walls, their vines
+   * and the foreground plants at the walls are pushed out to match; the rocks are stretched
+   * sideways a little rather than rebuilt, which is invisible on the scale of a step or two.
+   */
+  setArenaHalf(h) {
+    const s = h / 10;
+    WALL_SHADE.half.value = h;
+    for (const o of [this.frame, this.wallVines]) if (o) o.scale.x = s;
+    if (this.arenaProps) for (const m of this.arenaProps.children) {
+      const bx = m.userData.baseX;
+      if (bx !== undefined && Math.abs(bx) > 9) m.position.x = bx + Math.sign(bx) * (h - 10);
+    }
+  }
+
+  /**
+   * The side walls are a frame, not the show: their colour is muted and they darken from where
+   * they meet the play area out to the screen edge, so the eye stays on the level.
+   */
+  _shadeFrame(root) {
+    const done = new Set();
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of [].concat(o.material)) {
+        if (!m || done.has(m)) continue;
+        done.add(m);
+        const prev = m.onBeforeCompile, prevKey = m.customProgramCacheKey;
+        m.onBeforeCompile = function (sh, r) {
+          if (prev) prev.call(this, sh, r);
+          sh.uniforms.uWallHalf = WALL_SHADE.half; sh.uniforms.uWallIn = WALL_SHADE.inner; sh.uniforms.uWallOut = WALL_SHADE.outer; sh.uniforms.uWallMute = WALL_SHADE.mute;
+          sh.vertexShader = sh.vertexShader
+            .replace('#include <common>', '#include <common>\nvarying float vWallX;')
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWallX = (modelMatrix * vec4(transformed, 1.0)).x;');
+          sh.fragmentShader = sh.fragmentShader
+            .replace('#include <common>', '#include <common>\nvarying float vWallX;\nuniform float uWallHalf, uWallIn, uWallOut, uWallMute;')
+            .replace('#include <map_fragment>', `#include <map_fragment>
+              {
+                float o = clamp((abs(vWallX) - uWallHalf * 1.06) / (uWallHalf * 0.55), 0.0, 1.0);
+                float l = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(l), uWallMute) * vec3(0.93, 0.95, 1.0) * mix(uWallIn, uWallOut, o * o * (3.0 - 2.0 * o));
+              }`);
+        };
+        const base = prevKey && prevKey !== THREE.Material.prototype.customProgramCacheKey ? prevKey.call(m) : prev ? prev.toString().length + m.type : m.type;
+        m.customProgramCacheKey = () => base + '-wallshade';
+        m.needsUpdate = true;
+      }
+    });
+  }
+
   _arenaFrame() {
+    // V5: the innermost column of boulders is left out so the walls start further out
+    // and the trees beside them show; the outer layers still fill to the screen edge.
+    // (The column is still generated so the random sequence, and every other piece, stays put.)
+    const SKIP_INNER_COLUMN = true;
     const raw = new THREE.Group();
     const r = mulberry(55);
     for (const side of [-1, 1]) {
@@ -752,14 +951,14 @@ export class Background {
         w.position.set(side * (10.85 + (sc - 1) * 0.82 + r() * 0.12), y, (r() - 0.5) * 0.35);
         w.scale.set(side * sc, sc * (0.9 + r() * 0.25), 1.25 * (0.92 + r() * 0.2));
         w.rotation.set(0, (r() - 0.5) * 0.16, (r() - 0.5) * 0.1);
-        raw.add(w);
+        if (!SKIP_INNER_COLUMN) raw.add(w);
         y += 1.5 * sc;
       }
       // outer bulk so the frame reads as a cliff
       for (let y = -2; y < 16;) {
         const sc = 1.5 + r() * 0.5;
         const w = A.clone(r() < 0.5 ? 'Wall' : 'Wall2');
-        w.position.set(side * (12.5 + r() * 0.5), y, 0.3 + r() * 0.4);
+        w.position.set(side * ((SKIP_INNER_COLUMN ? 11.9 : 12.5) + r() * 0.5), y, 0.3 + r() * 0.4);
         w.scale.set(side * sc, sc * (0.95 + r() * 0.3), 1.5);
         w.rotation.set(0, (r() - 0.5) * 0.2, (r() - 0.5) * 0.12);
         raw.add(w);
@@ -785,9 +984,149 @@ export class Background {
         raw.add(b);
       }
     }
+    // top-up: the view now shows more sky (CANOPY_LIFT), so keep stacking the outer and back
+    // layers up past the top of the screen (own random stream, so the pieces above stay put)
+    const r2 = mulberry(77);
+    for (const side of [-1, 1]) {
+      for (let y = 15; y < 15 + CANOPY_LIFT + 3;) {
+        const sc = 1.5 + r2() * 0.5;
+        const w = A.clone(r2() < 0.5 ? 'Wall' : 'Wall2');
+        w.position.set(side * ((SKIP_INNER_COLUMN ? 11.9 : 12.5) + r2() * 0.5), y, 0.3 + r2() * 0.4);
+        w.scale.set(side * sc, sc * (0.95 + r2() * 0.3), 1.5);
+        w.rotation.set(0, (r2() - 0.5) * 0.2, (r2() - 0.5) * 0.12);
+        raw.add(w);
+        y += 1.55 * sc;
+      }
+      for (let y = 16.5; y < 16.5 + CANOPY_LIFT + 4;) {
+        const sc = 2.3 + r2() * 0.6;
+        const w = A.clone(r2() < 0.5 ? 'Wall' : 'Wall2');
+        w.position.set(side * (15.2 + r2() * 0.8), y, -0.4 + r2() * 0.5);
+        w.scale.set(side * sc * 1.3, sc * (0.95 + r2() * 0.3), 1.8);
+        w.rotation.set(0, (r2() - 0.5) * 0.2, (r2() - 0.5) * 0.12);
+        raw.add(w);
+        y += 1.55 * sc;
+      }
+      // outermost column so wide phone screens never see past the wall at the screen edge
+      for (let y = -3; y < 16.5 + CANOPY_LIFT + 4;) {
+        const sc = 2.3 + r2() * 0.6;
+        const w = A.clone(r2() < 0.5 ? 'Wall' : 'Wall2');
+        w.position.set(side * (18.6 + r2() * 0.6), y, -0.8 + r2() * 0.4);
+        w.scale.set(side * sc * 1.3, sc * (0.95 + r2() * 0.3), 1.8);
+        w.rotation.set(0, (r2() - 0.5) * 0.2, (r2() - 0.5) * 0.12);
+        raw.add(w);
+        y += 1.55 * sc;
+      }
+    }
+    this._wallVines(raw, r);
     // phones skip the frame in the shadow pass (it barely shadows the playfield)
     this.frame = A.mergeStatic(raw, { castShadow: !LOW, receiveShadow: true });
+    this._shadeFrame(this.frame);
     this.group.add(this.frame);
+  }
+
+  /**
+   * High-detail vines on the side walls. The wall models' own vine and moss pieces are
+   * low-poly blocks, so they are taken out and replaced by smooth stems that follow the
+   * rock surface (found by casting rays at the wall) with proper leaf shapes along them.
+   */
+  _wallVines(raw, r) {
+    raw.updateMatrixWorld(true);
+    const drop = [];
+    raw.traverse((o) => { if (o.isMesh && (o.material.name === 'Vine' || o.material.name === 'Moss')) drop.push(o); });
+    for (const o of drop) o.parent.remove(o);
+    raw.updateMatrixWorld(true);
+    const rocks = [];
+    raw.traverse((o) => { if (o.isMesh) rocks.push(o); });
+
+    const ray = new THREE.Raycaster();
+    const dir = new THREE.Vector3(0, 0, -1);
+    const surface1 = (x, y) => {
+      ray.set(new THREE.Vector3(x, y, 8), dir);
+      const hit = ray.intersectObjects(rocks, false)[0];
+      return hit ? hit.point.z : null;
+    };
+    // highest rock surface around a point, so a stem never cuts into a boulder's bulge
+    const surface = (x, y) => {
+      let best = null;
+      for (const [dx, dy] of [[0, 0], [0.18, 0], [-0.18, 0], [0, 0.25], [0, -0.25]]) {
+        const z = surface1(x + dx, y + dy);
+        if (z !== null && (best === null || z > best)) best = z;
+      }
+      return best;
+    };
+
+    const stemMat = leafMaterial('#3d7428');
+    const leafMats = ['#4c9a34', '#3b8530', '#62b040', '#2f7029'].map((c) => {
+      const m = leafMaterial(c);
+      m.side = THREE.DoubleSide;
+      return m;
+    });
+    // one leaf: a pointed oval with a slight fold down the middle
+    const shape = new THREE.Shape();
+    shape.moveTo(0, 0);
+    shape.bezierCurveTo(0.42, 0.18, 0.4, 0.72, 0, 1.0);
+    shape.bezierCurveTo(-0.4, 0.72, -0.42, 0.18, 0, 0);
+    const leafGeo = new THREE.ShapeGeometry(shape, lo(6, 3));
+    const lp = leafGeo.attributes.position;
+    for (let i = 0; i < lp.count; i++) lp.setZ(i, Math.abs(lp.getX(i)) * 0.35 - lp.getY(i) * 0.12);
+    leafGeo.computeVertexNormals();
+
+    const parts = [];
+    const perSide = lo(7, 5);
+    for (const side of [-1, 1]) {
+      for (let k = 0; k < perSide; k++) {
+        // spread across the visible face of the wall, more of them near the playfield
+        const x0 = side * (11.0 + Math.pow(r(), 1.3) * 5.0);
+        const top = 16.6 + CANOPY_LIFT - r() * 1.5;
+        const len = 5 + r() * 10;
+        const ph = r() * 6, amp = 0.15 + r() * 0.35, wav = 0.35 + r() * 0.4;
+        const pts = [];
+        let lastZ = 1.2;
+        const steps = Math.ceil(len * 3);
+        for (let i = 0; i <= steps; i++) {
+          const y = top - (i / steps) * len;
+          const x = x0 + Math.sin(y * wav + ph) * amp + Math.sin(y * 1.7 + ph * 2) * 0.06;
+          const z = surface(x, y);
+          lastZ = z === null ? lastZ : z;
+          pts.push(new THREE.Vector3(x, y, lastZ + 0.1));
+        }
+        const curve = new THREE.CatmullRomCurve3(pts);
+        const rad = 0.045 + r() * 0.03;
+        const tag = { top, len, ph: r() * 6.28 };
+        const add = (m) => { m.userData.sway = tag; parts.push(m); };
+        add(new THREE.Mesh(new THREE.TubeGeometry(curve, lo(steps * 4, steps * 2), rad, lo(6, 4)), stemMat));
+        // leaves in alternating pairs along the stem, smaller toward the tip
+        const nLeaves = Math.round(len * lo(2.6, 1.8));
+        for (let q = 0; q < nLeaves; q++) {
+          const t = (q + r() * 0.5) / nLeaves;
+          const p = curve.getPoint(t);
+          const tan = curve.getTangent(t);
+          const sideL = q % 2 ? 1 : -1;
+          const size = (0.34 + r() * 0.2) * (1 - t * 0.4);
+          const lf = new THREE.Mesh(leafGeo, leafMats[(r() * leafMats.length) | 0]);
+          lf.position.copy(p).addScaledVector(new THREE.Vector3(-tan.y, tan.x, 0), sideL * rad);
+          lf.position.z += 0.03;
+          // stalk points out from the stem and a little downward, leaf tilted toward the camera
+          lf.rotation.set(-0.5 + r() * 0.5, (r() - 0.5) * 0.6, sideL * (1.9 + r() * 0.7) + Math.atan2(tan.y, tan.x) + Math.PI / 2);
+          lf.scale.set(size, size, size);
+          add(lf);
+        }
+        // a few leaf clusters where the old moss tufts were
+        if (r() < 0.6) {
+          const p = curve.getPoint(0.2 + r() * 0.6);
+          for (let c = 0; c < 7; c++) {
+            const lf = new THREE.Mesh(leafGeo, leafMats[(r() * leafMats.length) | 0]);
+            const size = 0.36 + r() * 0.2;
+            lf.position.set(p.x + (r() - 0.5) * 0.3, p.y + (r() - 0.5) * 0.3, p.z + 0.04);
+            lf.rotation.set(-0.4 + r() * 0.4, (r() - 0.5) * 0.5, r() * Math.PI * 2);
+            lf.scale.setScalar(size);
+            add(lf);
+          }
+        }
+      }
+    }
+    this.wallVines = buildSwayMesh(parts);
+    this.group.add(this.wallVines);
   }
 
   /**
@@ -829,17 +1168,22 @@ export class Background {
       ['RedLeaf', 10.1, -0.4, 3.7, 1.9, 0.5, 0.1],
       ['Fern', 7.4, -0.6, 3.8, 1.4, -0.2, 0.2],
     ];
+    const corners = new THREE.Group(); // its own mesh: the painted backdrop swaps these for lit sprites
     for (const [list, side] of [[LEFT, 1], [RIGHT, -1]]) {
       for (const [name, x, y, z, sc, ry, rz] of list) {
         const o = A.clone(name);
         o.position.set(x, y, z);
         o.scale.set(sc * side, sc, sc); // mirrored on the right so everything leans inward
         o.rotation.set(0, ry * side, rz * side);
-        raw.add(o);
+        corners.add(o);
       }
     }
+    this.fgCorners = A.mergeStatic(corners, { castShadow: false, receiveShadow: false });
+    this.scene.add(this.fgCorners);
     // the canopy arch: one thick, gnarled limb spanning the top of the screen,
-    // wrapped in vines, with leaf clusters at both ends and vines hanging down
+    // wrapped in vines, with leaf clusters at both ends and vines hanging down.
+    // Switched off (CANOPY_ARCH): open sky above the top platform for the time-up saucer (SE1).
+    if (!CANOPY_ARCH) return;
     const barkMat = pbrMaterial('bark', { scale: 0.6, tint: '#c8a888' });
     const vineMat = leafMaterial('#3f8a2e');
     const leafMats = ['#3f9a3a', '#2f7d34', '#56ad3c'].map((c) => leafMaterial(c));
@@ -847,7 +1191,7 @@ export class Background {
     const limbPts = [];
     for (let i = 0; i <= 12; i++) {
       const t = i / 12, x = -15 + t * 30;
-      limbPts.push(new THREE.Vector3(x, 15.55 - Math.sin(t * Math.PI) * 0.45 + Math.sin(t * 17) * 0.12, 1.6 + Math.sin(t * 9) * 0.25));
+      limbPts.push(new THREE.Vector3(x, 15.55 + CANOPY_LIFT - Math.sin(t * Math.PI) * 0.45 + Math.sin(t * 17) * 0.12, 1.6 + Math.sin(t * 9) * 0.25));
     }
     const limbCurve = new THREE.CatmullRomCurve3(limbPts);
     const limb = new THREE.Mesh(displace(new THREE.TubeGeometry(limbCurve, 90, 0.42, 10), { amount: 0.1, freq: 1.6, seed: 2, oct: 3 }), barkMat);
@@ -885,7 +1229,7 @@ export class Background {
         ['FgBranch', 11.6, 14.6, 1.5, 1.2, -0.15], ['FgLeaves', 13.4, 13.0, 1.8, 1.4, Math.PI - 0.9],
       ]) {
         const o = A.clone(side < 0 && name === 'FgBranch' ? 'FgBranch2' : name);
-        o.position.set(x * side, y, z);
+        o.position.set(x * side, y + CANOPY_LIFT, z);
         o.scale.set(sc * -side, sc, sc);
         o.rotation.set(0, 0, rz * -side);
         raw.add(o);
@@ -911,7 +1255,19 @@ export class Background {
     this.scene.environment = hdri.envMap;
     this.sun.position.copy(hdri.sunDir).setY(Math.max(hdri.sunDir.y, 0.62)).normalize().multiplyScalar(30);
     this.sun.position.y += 5;
+    this.sunHome = this.sun.position.clone();
     if (this.themeIndex !== undefined) this.setTheme(this.themeIndex);
+  }
+
+  /**
+   * 5.6: a stage can move the sun (time of day). dir = [x, y, z], roughly where the sun is seen from: x right,
+   * y up, z toward the viewer. null puts it back where the sky photo has it. The 3D stage's lights and shadows
+   * and the lit near layer of the painted backdrop (backdrop3d.js) all follow it.
+   */
+  setSunDir(dir) {
+    if (!this.sunHome) this.sunHome = this.sun.position.clone();
+    if (!dir) { this.sun.position.copy(this.sunHome); return; }
+    this.sun.position.set(dir[0], dir[1], dir[2]).normalize().multiplyScalar(30).add(this.sun.target.position);
   }
 
   setTheme(i) {
@@ -935,6 +1291,7 @@ export class Background {
     if (this.painted) {
       const l = BACKDROP_LIGHT[i % BACKDROP_LIGHT.length];
       this.backdrop.setLight(l);
+      setSpriteGlow(SPRITE_GLOW[i % SPRITE_GLOW.length]);
     }
     const night = i % THEMES.length === 4;
     u.uCloudLit.value.set(night ? '#8a78c8' : '#ffffff').lerp(new THREE.Color(th.sun), 0.25);
@@ -947,7 +1304,14 @@ export class Background {
     for (const ray of this.rays) ray.material.color.set(th.sun);
     this.scene.fog = new THREE.Fog(th.fog, night ? 60 : 140, night ? 520 : 1100);
     this.hemi.color.set(th.hemiSky); this.hemi.groundColor.set(th.hemiGround); this.hemi.intensity = th.hemiI;
-    this.sun.color.set(th.sun); this.sun.intensity = th.sunI;
+    if (LOW) {
+      // phones have no fill light: its share goes into the sky light
+      const f = new THREE.Color(PHONE_FILL_K, PHONE_FILL_K, PHONE_FILL_K);
+      this.hemi.color.multiplyScalar(th.hemiI).add(f);
+      this.hemi.groundColor.multiplyScalar(th.hemiI).add(f);
+      this.hemi.intensity = 1;
+    }
+    this.sun.color.set(th.sun); this.sun.intensity = th.sunI * (LOW ? PHONE_SUN : 1);
     this.rim.color.set(th.rim);
     this.waterMat.uniforms.uDeep.value.set(th.water[0]);
     this.waterMat.uniforms.uShallow.value.set(th.water[1]);
@@ -958,7 +1322,8 @@ export class Background {
 
   update(dt, cam) {
     this.time += dt;
-    if (this.painted) this.backdrop.update(dt, cam);
+    updateWind(dt);
+    if (this.painted) this.backdrop.update(dt, cam, this.sun);
     const t = this.time;
     this.skyMat.uniforms.uTime.value = t;
     this.wfMat.uniforms.uTime.value = t;
@@ -968,11 +1333,13 @@ export class Background {
     for (const ray of this.rays) {
       ray.material.opacity = ray.userData.base * this.rayStrength * (0.6 + 0.4 * Math.sin(t * 0.35 + ray.userData.ph));
     }
-    // falling leaves drifting through the foreground
-    if (Math.random() < dt * 2.2) {
+    // falling leaves drifting through the foreground, carried by the wind
+    if (Math.random() < dt * (1.2 + WIND.strength)) {
+      const ws = WIND.strength * (WIND.speed || 1);
       const c = new THREE.Color(['#5aae2e', '#86cc44', '#c8b040', '#e0702a'][(Math.random() * 4) | 0]);
       this.fx.norm.spawn({
-        x: -14 + Math.random() * 28, y: 16, z: 0.8 + Math.random() * 3, vx: 0.4 + Math.random() * 0.8, vy: -0.9 - Math.random() * 0.6,
+        x: -14 + Math.random() * 28, y: 16 + CANOPY_LIFT, z: 0.8 + Math.random() * 3,
+        vx: (Math.random() - 0.5) * 0.3 + WIND.x * ws * (0.6 + Math.random() * 1.2), vy: -0.9 - Math.random() * 0.6 + WIND.y * ws * 0.6,
         life: 12, size: 0.28 + Math.random() * 0.14, sizeEnd: 0.28, r: c.r, g: c.g, b: c.b, a: 1, alphaEnd: 0.8,
         shape: 5, spin: (Math.random() - 0.5) * 3, drag: 0,
       });

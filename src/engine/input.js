@@ -20,6 +20,7 @@ export class Input {
     this.anyPressed = false;
     this.touch = null; // TouchControls, attached by the game
     window.addEventListener('keydown', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#settings, .quick-blur')) return; // sliders and buttons in Settings
       if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
       if (!e.repeat) this.anyPressed = true;
       this.keys.add(e.code);

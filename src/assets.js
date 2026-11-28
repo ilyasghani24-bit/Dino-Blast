@@ -2,11 +2,14 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { LOW as PHONE } from './quality.js';
 
 const lib = {};
+const clipLib = {};
 
-export async function loadAssets(url) {
-  const gltf = await new GLTFLoader().loadAsync(url);
+export async function loadAssets(buffer) {
+  const gltf = await new GLTFLoader().parseAsync(buffer, '');
   for (const child of [...gltf.scene.children]) {
     child.position.set(0, 0, 0);
     lib[child.name] = child;
@@ -22,13 +25,34 @@ export async function loadAssets(url) {
   return lib;
 }
 
+/**
+ * Load a rigged, animated character (its own .glb, or an ArrayBuffer of one) into the library.
+ * Root motion on the top bone is stripped: the game's physics moves the character.
+ */
+export async function loadCharacter(name, src, { rootBone = 'Bone' } = {}) {
+  const loader = new GLTFLoader();
+  const gltf = typeof src === 'string' ? await loader.loadAsync(src) : await loader.parseAsync(src, '');
+  const root = gltf.scene;
+  root.traverse((o) => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; }
+  });
+  for (const c of gltf.animations) c.tracks = c.tracks.filter((t) => t.name !== rootBone + '.position');
+  root.userData.skinned = true;
+  clipLib[name] = gltf.animations;
+  lib[name] = root;
+  return root;
+}
+
+export function clips(name) { return clipLib[name] || []; }
+
 export function has(name) { return !!lib[name]; }
 
 /** Shallow clone: geometry and materials are shared. */
 export function clone(name) {
   const src = lib[name];
   if (!src) throw new Error('Missing asset ' + name);
-  return src.clone(true);
+  const o = src.userData.skinned ? SkeletonUtils.clone(src) : src.clone(true);
+  return o;
 }
 
 /** Clone with per-instance materials so the instance can flash / tint independently. */
@@ -65,14 +89,38 @@ export function findMat(obj, name) {
  * Bake a group of static meshes into one mesh per material (few draw calls).
  * Works on any hierarchy; world transforms are applied.
  */
-export function mergeStatic(group, { castShadow = true, receiveShadow = true } = {}) {
+/** Layer for shadow-only stand-ins: the sun's shadow camera sees it, the game camera doesn't. */
+export const SHADOW_LAYER = 1;
+
+const bake = (geo, o) => {
+  const g = geo.clone();
+  g.applyMatrix4(o.matrixWorld);
+  for (const k of Object.keys(g.attributes)) if (!['position', 'normal'].includes(k)) g.deleteAttribute(k);
+  const ng = g.index ? g.toNonIndexed() : g;
+  if (o.matrixWorld.determinant() < 0) {
+    for (const attr of [ng.attributes.position, ng.attributes.normal]) {
+      if (!attr) continue;
+      const a = attr.array;
+      for (let i = 0; i < a.length; i += 9) for (let k = 0; k < 3; k++) { const t = a[i + 3 + k]; a[i + 3 + k] = a[i + 6 + k]; a[i + 6 + k] = t; }
+    }
+  }
+  return ng;
+};
+
+export function mergeStatic(group, { castShadow = true, receiveShadow = true, coarse = PHONE && !castShadow } = {}) {
   group.updateMatrixWorld(true);
   const buckets = new Map();
   group.traverse((o) => {
     if (!o.isMesh) return;
     const key = o.material.uuid;
-    if (!buckets.has(key)) buckets.set(key, { mat: o.material, geos: [] });
-    const g = o.geometry.clone();
+    if (!buckets.has(key)) buckets.set(key, { mat: o.material, geos: [], shadows: [], allProxied: true });
+    const b = buckets.get(key);
+    // refined rock (see refine.js): cast the shadow from the plain original instead
+    const sg = o.geometry.userData && o.geometry.userData.shadowGeo;
+    if (castShadow && sg) b.shadows.push(bake(sg, o)); else b.allProxied = false;
+    // coarse (5.5, phones: background scenery that casts no shadow): draw the plain rock copy, a quarter of the
+    // triangles, instead of the chiselled one. It's far from the camera and lit softly, so it reads the same
+    const g = (coarse && sg ? sg : o.geometry).clone();
     g.applyMatrix4(o.matrixWorld);
     for (const k of Object.keys(g.attributes)) if (!['position', 'normal'].includes(k)) g.deleteAttribute(k);
     const ng = g.index ? g.toNonIndexed() : g;
@@ -88,14 +136,27 @@ export function mergeStatic(group, { castShadow = true, receiveShadow = true } =
     buckets.get(key).geos.push(ng);
   });
   const out = new THREE.Group();
-  for (const { mat, geos } of buckets.values()) {
+  for (const { mat, geos, shadows, allProxied } of buckets.values()) {
     const merged = mergeGeometries(geos, false);
     if (!merged) continue;
     const m = new THREE.Mesh(merged, mat);
-    m.castShadow = castShadow && !mat.transparent;
+    const proxied = castShadow && allProxied && shadows.length && !mat.transparent;
+    m.castShadow = castShadow && !mat.transparent && !proxied;
     m.receiveShadow = receiveShadow;
     out.add(m);
+    if (proxied) {
+      // the shadow-only stand-in: same outline, a fraction of the triangles, never drawn in the picture
+      const sm = mergeGeometries(shadows, false);
+      if (sm) {
+        const s = new THREE.Mesh(sm, mat);
+        s.castShadow = true; s.receiveShadow = false;
+        s.layers.set(SHADOW_LAYER);
+        s.userData.shadowProxy = true;
+        out.add(s);
+      }
+    }
     geos.forEach((g) => g.dispose());
+    shadows.forEach((g) => g.dispose());
   }
   return out;
 }
@@ -138,5 +199,8 @@ export function renderIcon(name, { size = 256, yaw = -0.5, pitch = 0.1, fit = 1.
   scene.environment.dispose();
   pmrem.dispose();
   r.dispose();
+  // give the icon's graphics context back right away: phones allow only a few at once, and a lingering one can
+  // make the browser drop the game's own context ("ran out of graphics memory")
+  r.forceContextLoss();
   return url;
 }

@@ -1,5 +1,20 @@
 import * as THREE from 'three';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+import { isTouchDevice } from '../engine/touch.js';
+import SKY1K from '../blobs/sky1k.js';
+import { b64ToBuffer } from '../blobs/decode.js';
+
+function parseEXR(b64, type) {
+  const d = new EXRLoader().setDataType(type).parse(b64ToBuffer(b64));
+  const t = new THREE.DataTexture(d.data, d.width, d.height, d.format, d.type);
+  t.colorSpace = THREE.LinearSRGBColorSpace;
+  t.minFilter = THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
+  t.flipY = false;
+  t.needsUpdate = true;
+  return t;
+}
 
 // "Spiaggia di Mondello" HDRI (2K DWAA for the visible sky + 1K ZIP for lighting; 4K master in tools/hdri).
 // The sun sits at u = 0.6006 in the panorama. We rotate the panorama so the sun
@@ -27,13 +42,17 @@ function rotateColumns(tex, du) {
   }
 }
 
+const PHONE = isTouchDevice();
+
 export async function loadHDRI(renderer) {
   const [bg, env] = await Promise.all([
-    new EXRLoader().setDataType(THREE.HalfFloatType).loadAsync('assets/sky/sky_2k.exr'),
-    new EXRLoader().setDataType(THREE.FloatType).loadAsync('assets/sky/sky_1k.exr'),
+    // phones: the painted backdrop covers the sky dome, so the 1k sky serves for both and the 2k one is never
+    // loaded (16 MB less graphics memory, and no 2k download or decode on start-up)
+    PHONE ? null : import('../blobs/sky2k.js').then((m) => parseEXR(m.default, THREE.HalfFloatType)),
+    parseEXR(SKY1K, THREE.FloatType),
   ]);
   const du = TARGET_U - SUN_U;
-  rotateColumns(bg, du);
+  if (bg) rotateColumns(bg, du);
   rotateColumns(env, du);
 
   // Clamp in float, then store as half-float: 32-bit float textures aren't
@@ -45,7 +64,8 @@ export async function loadHDRI(renderer) {
   env.dispose();
   const envH = new THREE.DataTexture(half, env.image.width, env.image.height, THREE.RGBAFormat, THREE.HalfFloatType);
 
-  for (const t of [bg, envH]) {
+  const sky = bg || envH;
+  for (const t of new Set([sky, envH])) {
     t.mapping = THREE.EquirectangularReflectionMapping;
     t.colorSpace = THREE.LinearSRGBColorSpace;
     t.minFilter = THREE.LinearFilter;
@@ -58,5 +78,5 @@ export async function loadHDRI(renderer) {
   const envMap = pm.fromEquirectangular(envH).texture;
   pm.dispose();
   const sunDir = new THREE.Vector3(Math.cos(SUN_AZIMUTH) * Math.cos(SUN_ELEV), Math.sin(SUN_ELEV), Math.sin(SUN_AZIMUTH) * Math.cos(SUN_ELEV));
-  return { bg, env: envH, envMap, sunDir };
+  return { bg: sky, env: envH, envMap, sunDir };
 }

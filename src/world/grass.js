@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { LOW } from '../quality.js';
+import { WIND } from './litsprites.js';
+import { PERF } from '../engine/perf.js';
+import { LOW, PhysMat } from '../quality.js';
+import { isTouchDevice } from '../engine/touch.js';
 import { mulberry } from './level.js';
 
 // Instanced grass: each instance is a clump of curved, tapered blades. Wind and
@@ -8,18 +11,20 @@ const MAX_PUSH = 8;
 
 function clumpGeometry() {
   const pos = [], nrm = [], hgt = [];
+  // a fuller tuft: nine blades of different heights, each a smooth curve
   const blades = [
     [0.0, 0.0, 0.0, 1.0], [0.05, 0.03, 2.1, 0.78], [-0.045, -0.02, 4.1, 0.9],
-    [0.02, -0.05, 1.1, 0.66], [-0.03, 0.05, 5.3, 0.72],
+    [0.02, -0.05, 1.1, 0.66], [-0.03, 0.05, 5.3, 0.72], [0.07, -0.02, 3.2, 0.58],
+    [-0.065, 0.01, 0.6, 0.62], [0.01, 0.07, 2.7, 0.84], [-0.02, -0.07, 4.8, 0.55],
   ];
-  const segs = 2; // two bends per blade: reads as a chunky, faceted tuft
+  const segs = LOW ? 3 : 5; // more bends per blade: smooth, curved blades
   for (const [ox, oz, rot, hs] of blades) {
     const c = Math.cos(rot), s = Math.sin(rot);
     const P = (x, y, z) => [ox + x * c + z * s, y, oz - x * s + z * c];
     const rows = [];
     for (let i = 0; i <= segs; i++) {
       const t = i / segs;
-      const w = 0.055 * Math.pow(1 - t, 0.9) + 0.002;
+      const w = 0.045 * Math.pow(1 - t, 0.8) + 0.0015;
       const lean = 0.28 * t * t * hs;
       rows.push([P(-w, t * hs, lean), P(w, t * hs, lean), t * hs]);
     }
@@ -54,7 +59,7 @@ export class Grass {
       const n = Math.round((x1 - x0) * density);
       for (let i = 0; i < n; i++) {
         const x = x0 + rnd() * (x1 - x0);
-        if (s.floor && x > -3.05 && x < 3.05) continue; // rope bridge
+        if (s.floor && x > -3.05 && x < 3.05 && level.stage.bridge !== false) continue; // rope bridge
         // patchy: tufts gather in clumps with bare turf between them
         const patch = Math.sin(x * 1.7 + s.y * 3.1) * 0.5 + Math.sin(x * 0.63 + s.y) * 0.5;
         if (patch < -0.15 && rnd() < 0.85) continue;
@@ -65,7 +70,9 @@ export class Grass {
         spots.push([x, s.y + 0.02, z, (0.2 + rnd() * 0.22) * lane * front, rnd() * Math.PI * 2]);
       }
     }
-    return new Grass(spots, { seed });
+    // lighter graphics profiles keep only a share of the tufts (spread evenly)
+    const keep = PERF.grass >= 1 ? spots : spots.filter((_, i) => Math.floor((i + 1) * PERF.grass) > Math.floor(i * PERF.grass));
+    return new Grass(keep, { seed });
   }
 
   /** spots: [x, y, z, height, yaw, widthScale?] */
@@ -74,16 +81,20 @@ export class Grass {
     const rnd = mulberry(seed * 13 + spots.length);
     this.uniforms = (sharedUniforms ||= {
       uTime: { value: 0 },
+      uWindStr: { value: 1 },
+      uWindDir: WIND.dir,
       uPush: { value: Array.from({ length: MAX_PUSH }, () => new THREE.Vector4(0, -100, 0, 0)) },
     });
     if (!sharedMat) {
-    const mat = sharedMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.62, side: THREE.DoubleSide, sheen: LOW ? 0 : 0.22, sheenRoughness: 0.5, sheenColor: new THREE.Color('#a8e070') });
+    // the soft velvet sheen costs extra on every grass pixel: PCs only (on a phone screen it barely shows)
+    const mat = sharedMat = new PhysMat({ color: 0xffffff, roughness: 0.62, side: THREE.DoubleSide, sheen: LOW || isTouchDevice() ? 0 : 0.22, sheenRoughness: 0.5, sheenColor: new THREE.Color('#a8e070') });
     mat.onBeforeCompile = (sh) => {
       Object.assign(sh.uniforms, this.uniforms);
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', `#include <common>
           attribute float aH;
-          uniform float uTime;
+          uniform float uTime, uWindStr;
+          uniform vec2 uWindDir;
           uniform vec4 uPush[${MAX_PUSH}];
           varying float vH;`)
         .replace('#include <project_vertex>', `
@@ -94,8 +105,10 @@ export class Grass {
           float wind = sin(uTime * 1.9 + root.x * 0.7 + root.z * 0.9) * 0.6
                      + sin(uTime * 3.3 + root.x * 1.9) * 0.3
                      + sin(uTime * 0.55 + root.x * 0.15) * 0.6;
-          wp.x += wind * 0.07 * k;
-          wp.z += sin(uTime * 2.4 + root.x * 1.3) * 0.025 * k;
+          // blades lean downwind and wave; Settings controls strength, speed and direction
+          wp.x += (wind * 0.03 * abs(uWindDir.x) + (0.04 + wind * 0.01) * uWindDir.x) * k * uWindStr;
+          wp.y += uWindDir.y * 0.03 * k * uWindStr;
+          wp.z += sin(uTime * 2.4 + root.x * 1.3) * 0.01 * k * uWindStr;
           for (int i = 0; i < ${MAX_PUSH}; i++) {
             vec4 P = uPush[i];
             if (P.w <= 0.0) continue;
@@ -144,7 +157,8 @@ export class Grass {
 
   /** pushers: [{x, y, r}] */
   update(t, pushers) {
-    this.uniforms.uTime.value = t;
+    this.uniforms.uTime.value = WIND.time.value; // the shared wind clock (Settings speed)
+    this.uniforms.uWindStr.value = WIND.strength;
     const arr = this.uniforms.uPush.value;
     for (let i = 0; i < MAX_PUSH; i++) {
       const p = pushers[i];
